@@ -1,0 +1,44 @@
+name: build-rime-dll
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  rime:
+    runs-on: windows-2022
+    env:
+      NOVA_ROOT: C:\nova
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache boost and ggml
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            C:\nova\deps\boost_1_84_0
+            C:\nova\ggml-install
+          key: win-boost184-regex-ggml-417a024
+
+      - name: Setup dependencies
+        shell: cmd
+        run: build-rime.bat setup
+
+      - name: Build rime.dll with nova-lm
+        shell: cmd
+        run: build-rime.bat rime
+
+      - name: Show plugin line
+        shell: cmd
+        run: findstr /c:"rime_plugins_modules" "C:\nova\build-librime.log"
+
+      - name: Upload rime.dll
+        uses: actions/upload-artifact@v4
+        with:
+          name: rime-dll-nova-lm
+          if-no-files-found: error
+          path: |
+            C:\nova\src\librime\dist\lib\rime.dll
+            C:\nova\build-librime.log
