@@ -60,6 +60,7 @@ exit /b 0
 
 rem ---------------------------------------------------------------------------
 :rime
+call :find_vs || exit /b 1
 set "LR=%R%\src\librime"
 if not exist "%LR%\plugins\nova-lm" mkdir "%LR%\plugins\nova-lm"
 copy /y "%SRC%nova-lm\nova_lm.cc" "%LR%\plugins\nova-lm\" >nul || goto fail
