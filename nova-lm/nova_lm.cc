@@ -650,6 +650,7 @@ class NovaLmFilter : public rime::Filter {
     out << "#nova user frequency\n";
     for (const auto &kv : entries) out << encode(kv.first) << '\t' << kv.second << '\n';
     out.close();
+    std::remove(user_freq_path_.c_str());  // Windows rename cannot replace an existing file
     std::rename(tmp.c_str(), user_freq_path_.c_str());
   }
 
