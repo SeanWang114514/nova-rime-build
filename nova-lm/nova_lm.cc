@@ -441,7 +441,7 @@ class NovaLmFilter : public rime::Filter {
       config->GetBool("nova_lm/entity", &entity_);
       config->GetDouble("nova_lm/entity_threshold", &entity_thr_);
       config->GetBool("nova_lm/learn", &learn_);
-      config->GetBool("nova_lm/user_freq", &user_freq_);
+      config->GetBool("nova_lm/user_freq", &user_freq_on_);
       config->GetDouble("nova_lm/user_freq_weight", &user_freq_w_);
       config->GetInt("nova_lm/user_freq_max", &user_freq_max_);
       config->GetString("nova_lm/user_freq_file", &user_freq_file_);
@@ -480,7 +480,7 @@ class NovaLmFilter : public rime::Filter {
                           ? user_freq_file_
                           : (rime::Service::instance().deployer().user_data_dir / user_freq_file_).string();
 #endif
-    if (user_freq_) load_user_freq();
+    if (user_freq_on_) load_user_freq();
     g_want_ent = entity_;
     model(model_file_, charmap_file_, rare_file_, lexicon_file_, threads_);
     if (ready()) announce(engine_->context());
@@ -654,7 +654,7 @@ class NovaLmFilter : public rime::Filter {
   }
 
   void learn_from_commit(const u32string &text, const vector<bool> &drop) {
-    if (!learn_ || !user_freq_ || text.size() < 2) return;
+    if (!learn_ || !user_freq_on_ || text.size() < 2) return;
     // Han characters only: dates, phone numbers, emoji and other pass-through input must not
     // become GPT-2 preferences. Orange blocks the user did not pick are skipped as well.
     u32string s;
@@ -821,7 +821,7 @@ class NovaLmFilter : public rime::Filter {
       total += unseen || rare ? std::min(lp, kUnseen) : lp;
       if (typed) total += reading_w_ * m.reading_lp((*keys)[k], s[k]);
     }
-    if (user_freq_) total += user_bias(s);  // user_bias() takes user_mu_ itself
+    if (user_freq_on_) total += user_bias(s);  // user_bias() takes user_mu_ itself
     return total;
   }
   static constexpr float kUnseen = -20.f;  // nats
@@ -1585,7 +1585,7 @@ class NovaLmFilter : public rime::Filter {
 
   bool enabled_ = false, debug_ = false;
   // nova_lm/learn + nova_lm/user_freq: persistent user frequency, see the methods above.
-  bool learn_ = true, user_freq_ = true;
+  bool learn_ = true, user_freq_on_ = true;
   double user_freq_w_ = 0.25;  // nats per log1p(count)
   int user_freq_max_ = 200;
   string user_freq_file_ = "nova_lm/user_freq.txt", user_freq_path_;
