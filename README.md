@@ -9,12 +9,20 @@ but no CI job that produces `rime.dll`, and the weasel CI fetches a prebuilt lib
 
 ## Local change relative to upstream nova-lm
 
-`nova-lm/nova_lm.cc` is `nova-ime/nova-macos@nova` `nova-lm/nova_lm.cc` plus one switch:
+`nova-lm/nova_lm.cc` is `nova-ime/nova-macos@nova` `nova-lm/nova_lm.cc` plus two switches:
 
 * `nova_lm/merge_pronouns` (bool, default `true`).
   `norm()` folds 她/它 into 他 before scoring, so GPT-2 can never vote between 他们/她们/它们.
   Set `false` in the schema to keep the three pronouns distinct (的/地/得 still share a class).
   Debug env override: `NOVA_KEEP_PRONOUNS=1`.
+* `nova_lm/learn` + `nova_lm/user_freq` (bool, default `true`).
+  Committed Han words are counted in `<user data dir>/nova_lm/user_freq.txt` (`word\tcount`).
+  `score()` adds `nova_lm/user_freq_weight` (default `0.25`) × `ln(1+count)` nats, divided by
+  `sqrt(word length)`, capped at `nova_lm/user_freq_max` (default `200`) commits per word.
+  This lets a word the user keeps choosing win a GPT-2 repick. Digits, emoji and orange blocks
+  the user did not pick are excluded. Set `nova_lm/learn: false` to stop recording, or
+  `nova_lm/user_freq: false` to keep recording but ignore the bias. Override the file with
+  `nova_lm/user_freq_file` (relative to the user data dir, or absolute).
 
 ## Usage
 

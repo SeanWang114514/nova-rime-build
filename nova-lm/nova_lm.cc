@@ -110,6 +110,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <ctime>
 
 #include <algorithm>
@@ -439,6 +440,11 @@ class NovaLmFilter : public rime::Filter {
       config->GetBool("nova_lm/merge_pronouns", &merge_pronouns_);
       config->GetBool("nova_lm/entity", &entity_);
       config->GetDouble("nova_lm/entity_threshold", &entity_thr_);
+      config->GetBool("nova_lm/learn", &learn_);
+      config->GetBool("nova_lm/user_freq", &user_freq_);
+      config->GetDouble("nova_lm/user_freq_weight", &user_freq_w_);
+      config->GetInt("nova_lm/user_freq_max", &user_freq_max_);
+      config->GetString("nova_lm/user_freq_file", &user_freq_file_);
     }
     g_merge_pronoun = merge_pronouns_;
     if (debug_) {
@@ -463,6 +469,18 @@ class NovaLmFilter : public rime::Filter {
     charmap_file_ = resolve(charmap_file_);
     rare_file_ = resolve(rare_file_);
     lexicon_file_ = resolve(lexicon_file_);
+    // The user-frequency file is output as well as input, so resolve() (which returns "" for a
+    // missing file) cannot be used. It always lives under the user data dir unless absolute.
+#ifdef _WIN32
+    user_freq_path_ = (!user_freq_file_.empty() && rime::path(user_freq_file_).is_absolute())
+                          ? user_freq_file_
+                          : (rime::Service::instance().deployer().user_data_dir / user_freq_file_).string();
+#else
+    user_freq_path_ = (!user_freq_file_.empty() && user_freq_file_[0] == '/')
+                          ? user_freq_file_
+                          : (rime::Service::instance().deployer().user_data_dir / user_freq_file_).string();
+#endif
+    if (user_freq_) load_user_freq();
     g_want_ent = entity_;
     model(model_file_, charmap_file_, rare_file_, lexicon_file_, threads_);
     if (ready()) announce(engine_->context());
@@ -475,6 +493,7 @@ class NovaLmFilter : public rime::Filter {
       if (drop_orange_ && at != u32string::npos)
         for (auto [a, b] : shown_orange_)
           for (size_t i = a; i < b; i++) drop[at + i] = true;
+      learn_from_commit(text, drop);
       shown_top_.clear();
       shown_orange_.clear();
       last_ages_.clear();
@@ -589,6 +608,121 @@ class NovaLmFilter : public rime::Filter {
   }
 
  private:
+  // Persistent user frequency. Learned on commit, added as a small bias to GPT-2's score so words
+  // the user keeps picking can win a repick. Kept out of history_ on purpose: that only feeds the
+  // left context, while this is a per-word preference.
+  void load_user_freq() {
+    std::lock_guard<std::mutex> lock(user_mu_);
+    user_freq_.clear();
+    user_freq_total_ = 0;
+    if (user_freq_path_.empty()) return;
+    std::ifstream in(user_freq_path_);
+    if (!in) return;
+    string line;
+    while (std::getline(in, line)) {
+      if (line.empty() || line[0] == '#') continue;
+      size_t tab = line.find('\t');
+      if (tab == string::npos) continue;
+      u32string word = decode(line.substr(0, tab));
+      if (word.empty()) continue;
+      unsigned long count = std::strtoul(line.c_str() + tab + 1, nullptr, 10);
+      if (!count) continue;
+      if (user_freq_.size() >= 4096) break;
+      user_freq_[word] += (uint32_t)count;
+      user_freq_total_ += count;
+    }
+  }
+
+  void save_user_freq() {
+    if (user_freq_path_.empty()) return;
+    vector<std::pair<u32string, uint32_t>> entries;
+    {
+      std::lock_guard<std::mutex> lock(user_mu_);
+      entries.reserve(user_freq_.size());
+      for (const auto &kv : user_freq_) entries.push_back(kv);
+    }
+    std::sort(entries.begin(), entries.end(), [](const auto &a, const auto &b) {
+      return encode(a.first) < encode(b.first);
+    });
+    string tmp = user_freq_path_ + ".tmp";
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    if (!out) return;
+    out << "#nova user frequency\n";
+    for (const auto &kv : entries) out << encode(kv.first) << '\t' << kv.second << '\n';
+    out.close();
+    std::rename(tmp.c_str(), user_freq_path_.c_str());
+  }
+
+  void learn_from_commit(const u32string &text, const vector<bool> &drop) {
+    if (!learn_ || !user_freq_ || text.size() < 2) return;
+    // Han characters only: dates, phone numbers, emoji and other pass-through input must not
+    // become GPT-2 preferences. Orange blocks the user did not pick are skipped as well.
+    u32string s;
+    for (size_t i = 0; i < text.size(); i++)
+      if (!drop[i] && is_han(text[i])) s.push_back(text[i]);
+    if (s.size() < 2) return;
+    // Get the model before taking user_mu_: Apply() holds g_mutex while scoring, so the lock
+    // order must stay g_mutex -> user_mu_ everywhere (never the reverse).
+    auto m = ready();
+    vector<u32string> words;
+    for (size_t i = 0; i < s.size();) {
+      size_t len = 0;
+      if (m) {
+        for (size_t L = std::min<size_t>(4, s.size() - i); L >= 2; L--) {
+          if (m->lexicon.count(s.substr(i, L))) { len = L; break; }
+        }
+      }
+      if (len) {
+        words.push_back(s.substr(i, len));
+        i += len;
+      } else {
+        // Unknown word: a 2-character gram is the smallest thing worth preferring.
+        if (i + 1 < s.size()) words.push_back(s.substr(i, 2));
+        i++;
+      }
+    }
+    if (words.empty()) return;
+    bool changed = false;
+    {
+      std::lock_guard<std::mutex> lock(user_mu_);
+      for (const auto &w : words) {
+        auto &count = user_freq_[w];
+        if (count < (uint32_t)std::max(1, user_freq_max_)) {
+          count++;
+          user_freq_total_++;
+          changed = true;
+        }
+      }
+      if (user_freq_.size() > 4096) {
+        size_t excess = user_freq_.size() - 4096;
+        for (auto it = user_freq_.begin(); it != user_freq_.end() && excess; ) {
+          user_freq_total_ -= it->second;
+          it = user_freq_.erase(it);
+          excess--;
+        }
+      }
+    }
+    if (changed) save_user_freq();
+  }
+
+  // Nats toward sentences containing words the user picked before. Longest match at each
+  // position avoids counting 中国 twice as 中 and 中国. Weight and count cap keep this well below
+  // the GPT-2 log-probability differences between candidates.
+  float user_bias(const u32string &s) {
+    float bias = 0;
+    std::lock_guard<std::mutex> lock(user_mu_);
+    for (size_t i = 0; i + 1 < s.size(); i++) {
+      for (size_t len = std::min<size_t>(4, s.size() - i); len >= 2; len--) {
+        auto it = user_freq_.find(s.substr(i, len));
+        if (it == user_freq_.end()) continue;
+        double count = std::min<double>(it->second, user_freq_max_);
+        bias += (float)(user_freq_w_ * std::log1p(count) / std::sqrt((double)len));
+        break;
+      }
+    }
+    return bias;
+  }
+
   struct Beam {
     u32string text;
     float score;
@@ -687,6 +821,7 @@ class NovaLmFilter : public rime::Filter {
       total += unseen || rare ? std::min(lp, kUnseen) : lp;
       if (typed) total += reading_w_ * m.reading_lp((*keys)[k], s[k]);
     }
+    if (user_freq_) total += user_bias(s);  // user_bias() takes user_mu_ itself
     return total;
   }
   static constexpr float kUnseen = -20.f;  // nats
@@ -1449,6 +1584,14 @@ class NovaLmFilter : public rime::Filter {
   }
 
   bool enabled_ = false, debug_ = false;
+  // nova_lm/learn + nova_lm/user_freq: persistent user frequency, see the methods above.
+  bool learn_ = true, user_freq_ = true;
+  double user_freq_w_ = 0.25;  // nats per log1p(count)
+  int user_freq_max_ = 200;
+  string user_freq_file_ = "nova_lm/user_freq.txt", user_freq_path_;
+  std::unordered_map<u32string, uint32_t> user_freq_;
+  double user_freq_total_ = 0;
+  mutable std::mutex user_mu_;
   string model_file_ = "nova_lm/gpt2.gguf", charmap_file_ = "nova_lm/charmap.tsv", rare_file_ = "nova_rare.txt";
   string lexicon_file_ = "nova_lexicon.txt";  // same file nova_sentences.lua reads
   double tau_ = 0.075;
