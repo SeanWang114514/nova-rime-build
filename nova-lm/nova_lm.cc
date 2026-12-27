@@ -525,7 +525,10 @@ class NovaLmFilter : public rime::Filter {
     });
   }
 
-  ~NovaLmFilter() override { commit_.disconnect(); }
+  ~NovaLmFilter() override {
+    commit_.disconnect();
+    if (user_freq_dirty_) save_user_freq();
+  }
 
   rime::an<rime::Translation> Apply(rime::an<rime::Translation> translation, rime::CandidateList *candidates) override {
     if (!enabled_) return translation;
@@ -633,8 +636,8 @@ class NovaLmFilter : public rime::Filter {
     }
   }
 
-  void save_user_freq() {
-    if (user_freq_path_.empty()) return;
+  bool save_user_freq() {
+    if (user_freq_path_.empty()) return false;
     vector<std::pair<u32string, uint32_t>> entries;
     {
       std::lock_guard<std::mutex> lock(user_mu_);
@@ -646,12 +649,13 @@ class NovaLmFilter : public rime::Filter {
     });
     string tmp = user_freq_path_ + ".tmp";
     std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-    if (!out) return;
+    if (!out) return false;
     out << "#nova user frequency\n";
     for (const auto &kv : entries) out << encode(kv.first) << '\t' << kv.second << '\n';
     out.close();
     std::remove(user_freq_path_.c_str());  // Windows rename cannot replace an existing file
     std::rename(tmp.c_str(), user_freq_path_.c_str());
+    return true;
   }
 
   void learn_from_commit(const u32string &text, const vector<bool> &drop) {
@@ -703,7 +707,17 @@ class NovaLmFilter : public rime::Filter {
         }
       }
     }
-    if (changed) save_user_freq();
+    if (changed) {
+      user_freq_dirty_ = true;
+      user_freq_dirty_commits_++;
+      auto now = std::chrono::steady_clock::now();
+      if (user_freq_dirty_commits_ >= 4 || now - user_freq_saved_at_ >= std::chrono::seconds(5)) {
+        save_user_freq();
+        user_freq_dirty_ = false;
+        user_freq_dirty_commits_ = 0;
+        user_freq_saved_at_ = now;
+      }
+    }
   }
 
   // Nats toward sentences containing words the user picked before. Longest match at each
@@ -761,16 +775,35 @@ class NovaLmFilter : public rime::Filter {
 
   // Put [CLS] + the last context characters in the KV cache, unless they are already there.
   void prepare(Model &m) {
-    vector<int> want{m.cls};
-    size_t from = history_.size() > (size_t)context_chars_ ? history_.size() - context_chars_ : 0;
-    for (size_t i = from; i < history_.size(); i++) want.push_back(token(m, history_[i]));
-    if (m.owner == this && want == context_) return;
-    m.lm.truncate(0);
-    int parent = -1;
-    for (int t : want) parent = m.lm.add(parent, t);
+    size_t window = (size_t)std::max(1, context_chars_);
+    size_t max_window = std::min(window + 64, (size_t)std::max(1, m.lm.max_pos() - 256));
+    max_window = std::max(window, max_window);
+    auto tail = [&](size_t keep) {
+      vector<int> v{m.cls};
+      size_t from = history_.size() > keep ? history_.size() - keep : 0;
+      for (size_t i = from; i < history_.size(); i++) v.push_back(token(m, history_[i]));
+      return v;
+    };
+    vector<int> want;
+    if (m.owner == this && !context_.empty()) {
+      vector<int> capped = tail(max_window);
+      bool prefix = capped.size() >= context_.size();
+      for (size_t i = 0; prefix && i < context_.size(); i++) prefix = capped[i] == context_[i];
+      want = prefix ? std::move(capped) : tail(window);
+    } else {
+      want = tail(window);
+    }
+    size_t common = 0;
+    if (m.owner == this) {
+      while (common < want.size() && common < context_.size() && want[common] == context_[common]) common++;
+      if (common == want.size() && want.size() == context_.size()) return;
+    }
+    m.lm.truncate((int)common);
+    int parent = common > 0 ? (int)common - 1 : -1;
+    for (size_t i = common; i < want.size(); i++) parent = m.lm.add(parent, want[i]);
     m.lm.flush();
     m.owner = this;
-    context_ = want;
+    context_.swap(want);
     tail_ = parent;
     reset_tree();
   }
@@ -1592,6 +1625,9 @@ class NovaLmFilter : public rime::Filter {
   string user_freq_file_ = "nova_lm/user_freq.txt", user_freq_path_;
   std::unordered_map<u32string, uint32_t> user_freq_;
   double user_freq_total_ = 0;
+  bool user_freq_dirty_ = false;
+  int user_freq_dirty_commits_ = 0;
+  std::chrono::steady_clock::time_point user_freq_saved_at_ = std::chrono::steady_clock::now();
   mutable std::mutex user_mu_;
   string model_file_ = "nova_lm/gpt2.gguf", charmap_file_ = "nova_lm/charmap.tsv", rare_file_ = "nova_rare.txt";
   string lexicon_file_ = "nova_lexicon.txt";  // same file nova_sentences.lua reads
