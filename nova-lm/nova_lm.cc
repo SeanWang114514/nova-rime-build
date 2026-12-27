@@ -787,7 +787,7 @@ class NovaLmFilter : public rime::Filter {
   // Put [CLS] + the last context characters in the KV cache, unless they are already there.
   void prepare(Model &m) {
     size_t window = (size_t)std::max(1, context_chars_);
-    size_t max_window = std::min(window + 16, (size_t)std::max(1, m.lm.max_pos() - 256));
+    size_t max_window = std::min(window + 64, (size_t)std::max(1, m.lm.max_pos() - 256));
     max_window = std::max(window, max_window);
     auto tail = [&](size_t keep) {
       vector<int> v{m.cls};
