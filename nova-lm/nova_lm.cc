@@ -543,12 +543,23 @@ class NovaLmFilter : public rime::Filter {
     if (debug_) {  // tests set the left context directly
       string forced = ctx->get_property("nova_lm_history");
       if (!forced.empty()) {
-        history_.clear();
-        for (char32_t c : decode(forced == "-" ? "" : forced))
-          if (c != U' ' && c != U'\t' && c != U'\n' && c != U'\u3000') history_.push_back(c);
+        u32string next;
+        if (forced != "-")
+          for (char32_t c : decode(forced))
+            if (c != U' ' && c != U'\t' && c != U'\n' && c != U'\u3000') next.push_back(c);
+        bool same = forced != "-" && !next.empty();
+        if (same && next.size() >= (size_t)context_chars_ && history_.size() >= next.size())
+          same = std::equal(next.begin(), next.end(), history_.begin() + (history_.size() - next.size()));
+        else if (same && next.size() < (size_t)context_chars_)
+          same = history_ == next;
+        else if (same)
+          same = false;
         ctx->set_property("nova_lm_history", "");
-        std::lock_guard<std::mutex> lock(g_mutex);
-        prepare(*m);
+        if (!same) {
+          history_.swap(next);
+          std::lock_guard<std::mutex> lock(g_mutex);
+          prepare(*m);
+        }
       }
     }
     // Take the first candidate and the whole sentences after it; nova_sentences writes the tree
